@@ -8,8 +8,8 @@ Saves your vaults outside themselves as points in time, to a folder or external 
 
 - 打开 Ribbon 上的「本地备份」Space：左边是时间点，点一份看它和现在哪里不一样。第一次打开时确认位置，点「开始备份」。
   Open the Local backup Space from the ribbon. The left side lists the time points; pick one to see how it differs from now. The first time, confirm the location and press **Start backing up**.
-- 单个文件：勾上要换回去的文件，点「恢复选中的 N 个」。恢复前先把现在的库存一份「恢复前」时间点；后来才有的文件移进回收站，不直接删除。
-  Single files: tick the files to bring back and press **Restore N selected**. The current vault is saved as a *Before restore* point first; files that came later go to the trash rather than being deleted.
+- 单个文件：勾上要换回去的文件，点「恢复选中的 N 个」。恢复前先把现在的库存一份「恢复前」时间点，要换掉的文件有一个没存下就不恢复；每个文件写入后读回核对；后来才有的文件移进回收站，不直接删除，有文件没恢复成时它们原地不动。
+  Single files: tick the files to bring back and press **Restore N selected**. The current vault is saved as a *Before restore* point first, and if any file about to be replaced isn't in it, nothing is restored. Each file is read back after writing. Files that came later go to the trash rather than being deleted, and stay where they are if any file failed to restore.
 - 整个库：「把整个库恢复到新文件夹…」会在原来的库旁边新建一个文件夹，原来的库不动。
   Whole vault: **Restore the whole vault to a new folder…** makes a new folder next to the original vault and leaves the original untouched.
 - 设置 › 插件设置 › 本地备份：位置、频率、要备份的库、最多占用多少空间。
