@@ -40,6 +40,8 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
   let running = null;
   const queue = [];
   const revealable = new Set();
+  const activeStage = new Map(); // token → staged at; a restore in progress keeps its staged copies
+  let stateWritable = true;
   let timer = null, closed = false;
   const controller = new AbortController();
 
@@ -57,10 +59,15 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
       const r = await readJson(stateFile);
       if (!r.missing && r.value && typeof r.value === 'object') state = { vaults: {}, notifiedAt: {}, ...r.value };
     } catch (e) {
-      // state.json only caches what the destination already records (which snapshots exist), so a broken one is
-      // set aside and started afresh rather than blocking backups.
-      log(`state.json could not be read (${e.message}); starting a new one`);
-      await fsp.rename(stateFile, `${stateFile}.broken-${Date.now()}`).catch(() => {});
+      // state.json only caches what the destination already records (which snapshots exist): a corrupt one is set
+      // aside and started afresh. One that can't be read right now is left alone and not written over this session.
+      if (e.corrupt) {
+        log(`state.json is damaged (${e.message}); set aside, starting a new one`);
+        await fsp.rename(stateFile, `${stateFile}.broken-${Date.now()}`).catch(() => {});
+      } else {
+        stateWritable = false;
+        log(`state.json could not be read (${e.message}); kept as is, not written this session`);
+      }
     }
   }
   const ready = () => (loaded ??= load());
@@ -77,13 +84,22 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
       vaults: c.vaults && typeof c.vaults === 'object' ? c.vaults : {},
     };
   }
-  const saveConfig = () => writeJsonAtomic(configFile, config);
-  const saveState = () => writeJsonAtomic(stateFile, state).catch((e) => log(`state.json write failed: ${e.message}`));
+  // Writes go out one at a time and always carry the latest config / state.
+  let configWrites = Promise.resolve(), stateWrites = Promise.resolve();
+  const saveConfig = () => (configWrites = configWrites.catch(() => {}).then(() => writeJsonAtomic(configFile, config)));
+  const saveState = () => {
+    if (!stateWritable) return Promise.resolve();
+    return (stateWrites = stateWrites.then(() => writeJsonAtomic(stateFile, state)).catch((e) => log(`state.json write failed: ${e.message}`)));
+  };
+  // Changes to the config (vault reports, settings, reset) take turns, so one never undoes another.
+  let configTurn = Promise.resolve();
+  const configLocked = (fn) => { const run = configTurn.then(fn, fn); configTurn = run.catch(() => {}); return run; };
 
   /** The desktop half reports the vaults it knows. New ones are added (cloud mirrors off by default); settings the
    *  user already chose are never changed. The first report creates the config with the default destination in the
    *  app's language at that moment, fixed from then on. */
-  async function mergeVaults(list, locale) {
+  const mergeVaults = (list, locale) => configLocked(() => mergeVaultsNow(list, locale));
+  async function mergeVaultsNow(list, locale) {
     if (configError || !Array.isArray(list)) return;
     const clean = list.filter((v) => v && typeof v.root === 'string' && path.isAbsolute(v.root)).slice(0, 50);
     if (!clean.length) return;
@@ -106,10 +122,10 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
 
   // ── destination helpers ──
   const roots = () => Object.keys(config?.vaults ?? {});
-  const destCheck = () => checkDest(config.dest, roots(), { autoCreate: config.destAuto });
   async function seriesByKey(key) {
     if (typeof key !== 'string' || !key || key.startsWith('.') || /[\\/\0]/.test(key)) throw new BackupError('bad-request', 'Bad series');
     const dir = path.join(config.dest, key);
+    if (!(await fsp.lstat(dir).catch(() => null))?.isDirectory()) throw new BackupError('series-missing', key);
     const r = await readJson(path.join(dir, SERIES));
     if (r.missing || r.value?.format !== FORMAT || r.value?.pluginId !== PLUGIN_ID) throw new BackupError('series-missing', key);
     return { dir, vault: r.value.vault };
@@ -139,7 +155,9 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     if (!v) throw new BackupError('vault-unknown');
     const st = (state.vaults[root] ??= {});
     const t = now();
-    const dest = await destCheck();
+    // The destination is fixed for the whole run: a settings change meanwhile applies from the next run.
+    const destPath = config.dest;
+    const dest = await checkDest(destPath, roots(), { autoCreate: config.destAuto });
     if (!dest.ok) {
       if (dest.code === 'dest-missing') state.destMissingSince ??= t;
       Object.assign(st, { lastCode: dest.code, lastCodeAt: t });
@@ -149,17 +167,18 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     state.destMissingSince = null;
     try {
       const res = await createSnapshot({
-        dest: config.dest, vault: { root, name: v.name }, reason, force: reason !== 'auto', now: t, signal: controller.signal,
+        dest: destPath, vault: { root, name: v.name }, reason, force: reason !== 'auto', now: t, signal: controller.signal,
         onProgress: (p) => { if (running) Object.assign(running, p); },
       });
       Object.assign(st, { lastAttemptAt: t, lastCode: res.skipped ?? 'ok', lastCodeAt: t, lastError: null });
-      if (res.id) {
-        Object.assign(st, { lastOkAt: t, lastId: res.id, lastStats: res.stats });
+      if (res.id) Object.assign(st, { lastOkAt: t, lastId: res.id, lastStats: res.stats });
+      // Nothing is deleted right before a restore: the snapshot being restored from must stay put.
+      if (res.id && reason !== 'pre-restore') {
         const pr = await pruneSeries(res.series, t).catch((e) => ({ error: e }));
         if (pr.error) log(`prune failed: ${pr.error.message}`);
-        const space = await diskSpace(config.dest);
+        const space = await diskSpace(destPath);
         if (space?.total) {
-          const cap = await enforceCap(config.dest, Math.floor(space.total * config.capPercent / 100)).catch((e) => ({ error: e }));
+          const cap = await enforceCap(destPath, Math.floor(space.total * config.capPercent / 100)).catch((e) => ({ error: e }));
           if (cap.error) log(`size cap check failed: ${cap.error.message}`);
           st.overCap = !!cap.overCap;
         }
@@ -201,6 +220,9 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
       try { kids = await fsp.readdir(root); } catch { continue; }
       for (const k of kids) {
         const p = path.join(root, k);
+        const at = activeStage.get(k);
+        if (at && now() - at < DAY) continue;
+        activeStage.delete(k);
         const st = await fsp.stat(p).catch(() => null);
         if (st && now() - st.mtimeMs > STAGE_TTL) await fsp.rm(p, { recursive: true, force: true }).catch(() => {});
       }
@@ -264,7 +286,8 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     return { ok: true };
   }
 
-  async function patchConfig(patch = {}) {
+  const patchConfig = (patch = {}) => configLocked(() => patchConfigNow(patch));
+  async function patchConfigNow(patch) {
     await ready(); needConfig();
     const next = { ...config, vaults: { ...config.vaults } };
     if ('enabled' in patch) next.enabled = patch.enabled === true;
@@ -286,6 +309,9 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
         if (path.basename(d) !== sub) {
           const parent = await fsp.stat(d).catch(() => null);
           if (!parent?.isDirectory()) throw new BackupError('dest-missing');
+          // Check before making anything: a pick inside a vault must not leave a stray folder in it.
+          const pre = await checkDest(d, Object.keys(next.vaults), { autoCreate: false });
+          if (!pre.ok && pre.code === 'dest-overlaps-vault') throw new BackupError(pre.code, pre.code, { vault: pre.vault });
           d = path.join(d, sub);
           await fsp.mkdir(d).catch((e) => { if (e.code !== 'EEXIST') throw new BackupError('dest-unwritable', e.code); });
         }
@@ -301,7 +327,8 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
   }
 
   /** Set an unreadable config.json aside (kept as config.json.broken-<time>) and start from defaults. */
-  async function resetConfig({ locale } = {}) {
+  const resetConfig = (o = {}) => configLocked(() => resetConfigNow(o));
+  async function resetConfigNow({ locale } = {}) {
     await ready();
     if (!configError) return { ok: true, config: publicConfig() };
     await fsp.rename(configFile, `${configFile}.broken-${Date.now()}`).catch((e) => { if (e.code !== 'ENOENT') throw e; });
@@ -384,24 +411,41 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     if (!(await liveRoot(m))) throw new BackupError('not-live');
     await cleanStaging().catch(() => {});
     const token = crypto.randomBytes(8).toString('hex');
+    activeStage.set(token, now());
     // Staged under numbers, not vault paths: whatever characters a note's path has, the plugin-data path stays plain.
     const files = await stageFiles(m, rels, path.join(stagingRoot, token), { nameOf: (_rel, i) => String(i) });
     return { ok: true, token, files: files.map((f) => ({ rel: f.rel, size: f.size, sha256: f.sha256, ...(f.tooLarge ? { tooLarge: true, path: null } : { path: `cache/staging/${token}/${f.name}` }) })) };
   }
   async function unstage({ token }) {
     if (typeof token !== 'string' || !/^[0-9a-f]{16}$/.test(token)) throw new BackupError('bad-request');
+    activeStage.delete(token);
     await fsp.rm(path.join(stagingRoot, token), { recursive: true, force: true });
     return { ok: true };
   }
 
   /** Before any in-place restore: a full snapshot of the vault as it is now. The restore must not go ahead if this fails. */
-  async function preRestore({ series }) {
+  async function preRestore({ series, rels }) {
     await ready(); needConfig();
+    if (!Array.isArray(rels) || !rels.length || rels.length > 5000 || !rels.every(safeRel)) throw new BackupError('bad-request', 'rels');
     const s = await seriesByKey(series);
     const root = Object.keys(config.vaults).find((r) => samePath(r, s.vault.root));
     if (!root) throw new BackupError('not-live');
     const res = await enqueue(root, 'pre-restore');
     if (!res?.id) throw new BackupError('pre-restore-failed', res?.skipped ?? 'no snapshot');
+    // Every file the restore is about to overwrite or move to the trash must be in it, copied whole and still.
+    const m = await readManifest(res.series, res.id);
+    const skipped = new Set((m.stats?.skipped ?? []).map((x) => x.rel));
+    const gaps = [];
+    for (const rel of rels) {
+      const st = await fsp.lstat(path.join(root, ...rel.split('/'))).catch((e) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? null : e));
+      if (st instanceof Error) { gaps.push(rel); continue; }
+      if (!st) continue; // nothing there now: nothing to keep
+      const f = m.files.get(rel);
+      if (!st.isFile() || !f || f.unstable || skipped.has(rel)) gaps.push(rel);
+    }
+    if (gaps.length || (m.stats?.skippedCount ?? 0) > (m.stats?.skipped?.length ?? 0)) {
+      throw new BackupError('pre-restore-failed', `not saved: ${gaps.slice(0, 5).join(', ') || 'some files'}`, { gaps: gaps.slice(0, 50) });
+    }
     return { ok: true, id: res.id };
   }
 
@@ -410,8 +454,10 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     await ready(); needConfig();
     const { m } = await manifestOf(series, id);
     let mm = m;
-    if (Array.isArray(rels) && rels.length) {
-      const want = new Set(rels.filter(safeRel));
+    if (rels !== undefined && rels !== null) {
+      // Exactly the files asked for: a path that isn't in this snapshot is a mistake, not something to drop quietly.
+      if (!Array.isArray(rels) || !rels.length || rels.length > 20000 || !rels.every((r) => safeRel(r) && m.files.has(r))) throw new BackupError('bad-request', 'rels');
+      const want = new Set(rels);
       const files = new Map([...m.files].filter(([rel]) => want.has(rel)));
       const dirs = [...new Set([...files.keys()].flatMap((rel) => rel.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))))];
       mm = { ...m, files, dirs, symlinks: new Map() };

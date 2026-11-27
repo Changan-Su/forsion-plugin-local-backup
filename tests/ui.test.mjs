@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { restoreInPlace, sha256Hex } from '../src/ui/restore.mjs';
+import { restoreInPlace, samePath, sha256Hex } from '../src/ui/restore.mjs';
 import { folded, lineDiff } from '../src/ui/diff.mjs';
 
 const enc = (s) => new TextEncoder().encode(s);
@@ -15,7 +15,11 @@ async function fake({ preRestore = true, vault = ROOT, switchAfterWrites = Infin
   let root = vault, writes = 0;
   const req = async (path, body) => {
     calls.push(path);
-    if (path === '/pre-restore') { if (!preRestore) throw Object.assign(new Error('disk full'), { code: 'disk-low' }); return { ok: true, id: '2026-11-27 15-00-00' }; }
+    if (path === '/pre-restore') {
+      if (!preRestore) throw Object.assign(new Error('disk full'), { code: 'disk-low' });
+      calls.preRels = body.rels;
+      return { ok: true, id: '2026-11-27 15-00-00' };
+    }
     if (path === '/stage') {
       const files = [];
       for (const rel of body.rels) {
@@ -46,6 +50,7 @@ test('restore in place: before-restore snapshot first, then write + read back, n
   const f = await fake();
   const r = await f.run();
   assert.equal(f.calls[0], '/pre-restore', 'nothing happens before the current state is saved');
+  assert.deepEqual(f.calls.preRels, ['a.md', 'gone.md', 'new.md'], 'the engine is told which files are about to change');
   assert.deepEqual(r.failed, []);
   assert.equal(r.restored, 3);
   assert.equal(text(f.disk.get('a.md')), '那时的 a');
@@ -70,17 +75,34 @@ test('restore in place: a staged copy that does not match its checksum is not wr
   assert.equal(text(f.disk.get('a.md')), '现在的 a');
 });
 
-test('restore in place: a write the host dropped is caught by reading it back', async () => {
+test('restore in place: a write the host dropped is caught by reading it back, and then nothing goes to the trash', async () => {
   const f = await fake({ dropWrite: 'gone.md' });
   const r = await f.run();
   assert.deepEqual(r.failed, ['gone.md']);
+  assert.deepEqual(r.trashKept, ['new.md'], 'a half-done restore keeps the newer files');
+  assert.ok(f.disk.has('new.md'));
+  assert.ok(!f.calls.some((c) => c.startsWith('trash:')));
+});
+
+test('restore in place: a host that cannot read back is not used to write', async () => {
+  const f = await fake();
+  delete f.app.readBytes;
+  await assert.rejects(f.run(), { code: 'needs-host' });
+  assert.deepEqual(f.calls, []);
+});
+
+test('paths: letter case counts only where the disk ignores it', () => {
+  assert.equal(samePath('/Users/x/Notes', '/users/x/notes/', true), true);
+  assert.equal(samePath('/home/x/Notes', '/home/x/notes', false), false);
+  assert.equal(samePath('/home/x/Notes/', '/home/x/Notes', false), true);
 });
 
 test('restore in place: switching vaults mid-way stops writing into the other vault', async () => {
   const f = await fake({ switchAfterWrites: 1 });
   const r = await f.run();
   assert.equal(f.calls.filter((c) => c.startsWith('write:')).length, 1);
-  assert.deepEqual(r.failed.sort(), ['gone.md', 'new.md']);
+  assert.deepEqual(r.failed, ['gone.md']);
+  assert.deepEqual(r.trashKept, ['new.md'], 'nothing is trashed after a stop');
   const wrong = await fake({ vault: '/another' });
   await assert.rejects(wrong.run(), { code: 'not-live' });
   assert.deepEqual(wrong.calls, []);

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   checkDest, createSnapshot, deleteSnapshot, diffWithCurrent, enforceCap, ignored, listSnapshots, planRetention,
-  pruneSeries, readManifest, restoreToFolder, safeName, safeRel, scan, seriesDir, stageFiles, DAY, MANIFEST,
+  pruneSeries, readManifest, restoreToFolder, safeName, safeRel, scan, seriesDir, stageFiles, within, acquireLock, DAY, MANIFEST,
 } from '../tangu-plugins/local-backup-engine/src/core.mjs';
 
 const WIN = process.platform === 'win32';
@@ -235,8 +235,54 @@ test('names and paths are safe', () => {
   assert.equal(safeName('a/b:c*'), 'a_b_c_');
   assert.equal(safeName('...'), 'Vault');
   assert.equal(safeName('CON'), '_CON');
-  for (const bad of ['../x', '/etc', 'a//b', 'a/./b', 'C:/x', 'a\\b', '']) assert.equal(safeRel(bad), false, bad);
+  for (const bad of ['../x', '/etc', 'a//b', 'a/./b', 'C:/x', '']) assert.equal(safeRel(bad), false, bad);
+  assert.equal(safeRel('a\\b'), !WIN, 'a backslash is an ordinary file name character outside Windows');
   assert.equal(safeRel('.amadeus/a.png'), true);
+  assert.equal(within('/a/..notes', '/a'), true, 'a folder whose name starts with two dots is inside');
+  assert.equal(within('/a/../b', '/a'), false);
+  assert.equal(within('/b', '/a'), false);
+});
+
+test('odd file names (__proto__, backslash) are backed up and restored like any other', async (t) => {
+  const files = { '__proto__': 'p', 'constructor.md': 'c', 'n.md': 'n' };
+  if (!WIN) files['a\\b.md'] = 'slash';
+  const { base, vault, dest, v } = await setup(t, files);
+  const r = await createSnapshot({ dest, vault: v, reason: 'manual' });
+  const m = await readManifest(r.series, r.id);
+  assert.deepEqual([...m.files.keys()].sort(), Object.keys(files).sort());
+  const out = await restoreToFolder(m, base, 'back');
+  assert.deepEqual(await tree(out), await tree(vault));
+});
+
+test('folders and files reached through links are never taken for ours', async (t) => {
+  if (WIN) return;
+  const base = await tmpdir(t);
+  const dest = path.join(base, 'dest'); await fsp.mkdir(dest);
+  const vault = { root: path.join(base, 'Notes'), name: 'Notes' };
+  await put(vault.root, { 'a.md': 'a' });
+  // somebody else's folder, with a series.json that links to a real one elsewhere
+  const other = path.join(base, 'elsewhere'); await fsp.mkdir(other);
+  await fsp.writeFile(path.join(other, 'series.json'), JSON.stringify({ format: 'forsion-local-backup', pluginId: 'local-backup', version: 1, vault: { root: vault.root, name: 'Notes' } }));
+  await fsp.mkdir(path.join(dest, 'Notes'));
+  await fsp.symlink(path.join(other, 'series.json'), path.join(dest, 'Notes', 'series.json'));
+  await assert.rejects(seriesDir(dest, vault, { create: true }), { code: 'unreadable' });
+  // a link named like the series folder is skipped, not followed
+  await fsp.rm(path.join(dest, 'Notes'), { recursive: true });
+  await fsp.symlink(other, path.join(dest, 'Notes'));
+  const s = await seriesDir(dest, vault, { create: true });
+  assert.match(path.basename(s), /^Notes \([0-9a-f]{6}\)$/);
+});
+
+test('the lock: a second writer is turned away; release only removes our own lock', async (t) => {
+  const dir = await tmpdir(t);
+  const a = await acquireLock(dir);
+  await assert.rejects(acquireLock(dir), { code: 'busy' });
+  await fsp.rm(path.join(dir, '.forsion-backup.lock'));
+  const b = await acquireLock(dir);
+  await a.release(); // stale handle: must not remove b's lock
+  await assert.rejects(acquireLock(dir), { code: 'busy' });
+  await b.release();
+  const c = await acquireLock(dir); await c.release();
 });
 
 test('a series folder name taken by another vault or by the user gets a suffix, never shared', async (t) => {

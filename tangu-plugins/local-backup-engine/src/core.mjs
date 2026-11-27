@@ -53,7 +53,7 @@ export function samePath(a, b) { return typeof a === 'string' && typeof b === 's
 /** a is b or inside b. */
 export function within(a, b) {
   const rel = path.relative(fold(path.resolve(b)), fold(path.resolve(a)));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 const real = (p) => fsp.realpath(p).catch(() => path.resolve(p));
 const rand = () => crypto.randomBytes(6).toString('hex');
@@ -61,7 +61,7 @@ const notFound = (e) => e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
 
 /** A vault-relative path from a manifest or a request: `/`-separated, no empty / `.` / `..` segments. */
 export function safeRel(rel) {
-  if (typeof rel !== 'string' || !rel || rel.length > 4096 || rel.includes('\0') || rel.includes('\\')) return false;
+  if (typeof rel !== 'string' || !rel || rel.length > 4096 || rel.includes('\0') || (WIN && rel.includes('\\'))) return false;
   if (rel.startsWith('/') || /^[a-zA-Z]:/.test(rel)) return false;
   return rel.split('/').every((s) => s !== '' && s !== '.' && s !== '..');
 }
@@ -86,7 +86,13 @@ export function formatId(t) {
  *  (permission, I/O, half-written, not JSON) throws `unreadable`: a read that failed is not an absent file. */
 export async function readJson(file) {
   let text;
-  try { text = await fsp.readFile(file, 'utf8'); } catch (e) {
+  try {
+    // Never follow a link: a backup.json or series.json pointing elsewhere must not make a folder look like ours.
+    const st = await fsp.lstat(file);
+    if (!st.isFile()) throw new BackupError('unreadable', `${path.basename(file)} is not a regular file`, { corrupt: true });
+    text = await fsp.readFile(file, 'utf8');
+  } catch (e) {
+    if (e instanceof BackupError) throw e;
     if (notFound(e)) return { missing: true };
     throw new BackupError('unreadable', `${path.basename(file)}: ${e.code ?? e.message}`, { cause: e });
   }
@@ -98,9 +104,27 @@ export async function readJson(file) {
 export async function writeJsonAtomic(file, value) {
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${rand()}`;
   const fh = await fsp.open(tmp, 'w');
-  try { await fh.writeFile(JSON.stringify(value, null, 1)); await fh.sync().catch(() => {}); } finally { await fh.close(); }
+  try {
+    await fh.writeFile(JSON.stringify(value, null, 1));
+    await fh.sync().catch((e) => { if (!['EINVAL', 'ENOTSUP', 'EPERM'].includes(e.code)) throw e; });
+  } catch (e) { await fh.close().catch(() => {}); await fsp.rm(tmp, { force: true }).catch(() => {}); throw e; }
+  await fh.close();
   try { await fsp.rename(tmp, file); } catch (e) { await fsp.rm(tmp, { force: true }); throw e; }
+  await syncDir(path.dirname(file));
 }
+/** Flush a folder's entries (POSIX); best effort, a no-op where folders can't be opened for syncing. */
+export async function syncDir(dir) {
+  if (WIN) return;
+  let fh;
+  try { fh = await fsp.open(dir, 'r'); await fh.sync(); } catch { /* best effort */ } finally { await fh?.close().catch(() => {}); }
+}
+/** Create `file` only if it does not exist (atomic: link fails on an existing target). False when it existed. */
+async function writeJsonExclusive(file, value) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${rand()}`;
+  await fsp.writeFile(tmp, JSON.stringify(value, null, 1), { flag: 'wx' });
+  try { await fsp.link(tmp, file); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } finally { await fsp.rm(tmp, { force: true }); }
+}
+const isRealDir = async (p) => { try { return (await fsp.lstat(p)).isDirectory(); } catch (e) { if (notFound(e)) return null; throw e; } };
 
 export function sha256File(file, signal) {
   return new Promise((resolve, reject) => {
@@ -191,15 +215,22 @@ export async function seriesDir(dest, vault, { create = false } = {}) {
   const base = safeName(vault.name || path.basename(vault.root));
   for (const name of [base, `${base} (${rootKey(vault.root)})`]) {
     const dir = path.join(dest, name);
-    const info = await readJson(path.join(dir, SERIES));
+    const kind = await isRealDir(dir).catch((e) => { throw new BackupError('dest-unreadable', e.code, { cause: e }); });
+    if (kind === false) continue; // a file or a link with that name: not ours
+    const info = kind ? await readJson(path.join(dir, SERIES)) : { missing: true };
     if (info.missing) {
       let kids = null;
       try { kids = await fsp.readdir(dir); } catch (e) { if (!notFound(e)) throw new BackupError('dest-unreadable', e.code, { cause: e }); }
       if (kids && kids.length) continue; // somebody else's folder
       if (!create) return null;
       await fsp.mkdir(dir).catch((e) => { if (e.code !== 'EEXIST') throw e; });
-      await writeJsonAtomic(path.join(dir, SERIES), { format: FORMAT, pluginId: PLUGIN_ID, version: VERSION, vault: { root: path.resolve(vault.root), name: vault.name ?? base }, createdAt: new Date().toISOString() });
-      return dir;
+      if (!(await isRealDir(dir))) continue;
+      const claim = { format: FORMAT, pluginId: PLUGIN_ID, version: VERSION, vault: { root: path.resolve(vault.root), name: vault.name ?? base }, createdAt: new Date().toISOString() };
+      if (await writeJsonExclusive(path.join(dir, SERIES), claim)) return dir;
+      // Another process claimed it at the same moment: it is ours only if it names this vault.
+      const again = await readJson(path.join(dir, SERIES));
+      if (!again.missing && ourSeries(again.value) && samePath(again.value.vault.root, vault.root)) return dir;
+      continue;
     }
     if (ourSeries(info.value) && samePath(info.value.vault.root, vault.root)) return dir;
   }
@@ -229,24 +260,43 @@ export async function listSeries(dest) {
 function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
-/** One writer per series across processes (an installed app and a dev build can share a destination). */
+/** One writer per series across processes (an installed app and a dev build can share a destination). The lock
+ *  carries a token: release removes it only while it is still ours, and a stale lock is taken over by renaming it
+ *  aside first (only one process wins the rename) and checking it is the stale one that was judged. A lock held by a
+ *  live process on this computer is never taken; one from another computer counts as stale after 2 hours without a
+ *  heartbeat (`beat()` refreshes it). */
 export async function acquireLock(dir) {
   const file = path.join(dir, LOCK);
-  for (let i = 0; i < 2; i++) {
+  const token = `${rand()}${rand()}`;
+  const readLock = async (p) => { try { return JSON.parse(await fsp.readFile(p, 'utf8')); } catch { return null; } };
+  for (let i = 0; i < 3; i++) {
     try {
       const fh = await fsp.open(file, 'wx');
-      try { await fh.writeFile(JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now() })); } finally { await fh.close(); }
-      return { release: () => fsp.rm(file, { force: true }) };
+      try { await fh.writeFile(JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now(), token })); } finally { await fh.close(); }
+      return {
+        token,
+        beat: () => fsp.utimes(file, new Date(), new Date()).catch(() => {}),
+        release: async () => { const cur = await readLock(file); if (cur?.token === token) await fsp.rm(file, { force: true }); },
+      };
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      let info = null, age = 0;
-      try { info = JSON.parse(await fsp.readFile(file, 'utf8')); } catch { /* being written, or garbage */ }
+      const info = await readLock(file);
+      let age;
       try { age = Date.now() - (await fsp.stat(file)).mtimeMs; } catch { continue; }
       const stale = info
-        ? (info.host === os.hostname() && !alive(info.pid)) || Date.now() - info.at > 12 * HOUR
-        : age > 60_000;
+        ? (info.host === os.hostname() ? !alive(info.pid) : age > 2 * HOUR)
+        : age > 10 * 60_000; // unreadable: only once it has sat there for a while
       if (!stale) throw new BackupError('busy', 'Another backup is writing to this folder');
-      await fsp.rm(file, { force: true });
+      const aside = `${file}.stale-${rand()}`;
+      try { await fsp.rename(file, aside); } catch { continue; } // another process took it over first
+      const moved = await readLock(aside);
+      if (info && moved?.token !== info.token) {
+        // What we moved is a fresh lock someone took in between: give it back and stand aside.
+        await fsp.link(aside, file).catch(() => {});
+        await fsp.rm(aside, { force: true });
+        throw new BackupError('busy', 'Another backup is writing to this folder');
+      }
+      await fsp.rm(aside, { force: true });
     }
   }
   throw new BackupError('busy', 'Another backup is writing to this folder');
@@ -264,7 +314,7 @@ const summarize = (m) => ({ id: m.id, createdAt: m.createdAt, finishedAt: m.fini
 /** Snapshots in a series, oldest first, as summaries (no file list). Folders that are not ours are ignored;
  *  folders that look like snapshots but whose manifest is missing or broken come back in `broken` (never deleted).
  *  `unreadable` = a manifest that failed to read (I/O, permission): callers must not delete anything then. */
-export async function listSnapshots(dir) {
+export async function listSnapshots(dir, { fresh = false } = {}) {
   let entries;
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) {
     if (notFound(e)) return { snaps: [], broken: [], writing: [], deleting: [], unreadable: false };
@@ -284,7 +334,7 @@ export async function listSnapshots(dir) {
       continue;
     }
     const key = `${file}|${st.mtimeMs}|${st.size}`;
-    let sum = summaryCache.get(key);
+    let sum = fresh ? null : summaryCache.get(key);
     if (!sum) {
       try {
         const r = await readJson(file);
@@ -307,9 +357,11 @@ export async function listSnapshots(dir) {
 export async function readManifest(series, id) {
   if (!ID_RE.test(id)) throw new BackupError('bad-request', 'Not a snapshot id');
   const dir = path.join(series, id);
+  if (!(await isRealDir(dir))) throw new BackupError('snapshot-unrecognized', id);
   const r = await readJson(path.join(dir, MANIFEST));
   if (r.missing || !validManifest(r.value, id)) throw new BackupError('snapshot-unrecognized', id);
   const m = r.value;
+  if (!(await isRealDir(path.join(dir, m.content)))) throw new BackupError('snapshot-unrecognized', id);
   const files = new Map();
   for (const [rel, f] of Object.entries(m.files)) if (safeRel(rel) && f && Number.isFinite(f.size)) files.set(rel, f);
   return { ...m, files, dirs: (m.dirs ?? []).filter(safeRel), symlinks: new Map(Object.entries(m.symlinks ?? {}).filter(([k]) => safeRel(k))), dir, contentDir: path.join(dir, m.content) };
@@ -355,7 +407,7 @@ async function copyStable(src, dst) {
     before = await fsp.lstat(src);
     await fsp.copyFile(src, dst, FS.COPYFILE_FICLONE);
     after = await fsp.lstat(src);
-    if (before.size === after.size && before.mtimeMs === after.mtimeMs) return { stat: after, unstable: false };
+    if (before.size === after.size && before.mtimeMs === after.mtimeMs && before.ino === after.ino && before.ctimeMs === after.ctimeMs) return { stat: after, unstable: false };
   }
   return { stat: after, unstable: true };
 }
@@ -371,6 +423,8 @@ async function copyStable(src, dst) {
 export async function createSnapshot({ dest, vault, reason = 'auto', force = false, now = Date.now(), signal, onProgress }) {
   const series = await seriesDir(dest, vault, { create: true });
   const lock = await acquireLock(series);
+  const beat = setInterval(() => void lock.beat(), 5 * 60_000);
+  beat.unref?.();
   let tmp = null;
   try {
     const listing = await listSnapshots(series);
@@ -419,14 +473,15 @@ export async function createSnapshot({ dest, vault, reason = 'auto', force = fal
     const space = await diskSpace(series);
     if (space && space.free - needBytes < reserveOf(space.total)) throw new BackupError('disk-low', 'Not enough free space on the backup disk', { need: needBytes, free: space.free });
 
-    tmp = path.join(series, `.writing-${Date.now().toString(36)}-${rand()}`);
-    await fsp.mkdir(tmp);
+    const writing = path.join(series, `.writing-${Date.now().toString(36)}-${rand()}`);
+    await fsp.mkdir(writing); // a clash throws before `tmp` is set, so the catch below never removes a folder we didn't make
+    tmp = writing;
     await writeJsonAtomic(path.join(tmp, WRITING_MARK), { format: FORMAT, pluginId: PLUGIN_ID, pid: process.pid, startedAt: new Date(now).toISOString() });
     const content = safeName(vault.name || path.basename(vault.root));
     const out = path.join(tmp, content);
     await fsp.mkdir(out);
     for (const d of scanned.dirs) await fsp.mkdir(abs(out, d), { recursive: true });
-    const files = {}, skipped = [...scanned.skipped];
+    const files = Object.create(null), skipped = [...scanned.skipped]; // no prototype: a file named __proto__ is a file
     let copied = 0, copiedBytes = 0, linked = 0, bytes = 0, unstable = 0, done = 0;
     for (const p of plan) {
       signal?.throwIfAborted();
@@ -460,7 +515,7 @@ export async function createSnapshot({ dest, vault, reason = 'auto', force = fal
       files[p.rel] = entry; bytes += entry.size;
       if (onProgress && ++done % 200 === 0) onProgress({ done, total: plan.length });
     }
-    const symlinks = {};
+    const symlinks = Object.create(null);
     for (const [rel, target] of scanned.symlinks) {
       symlinks[rel] = target;
       await fsp.symlink(target, abs(out, rel)).catch(() => {}); // recorded in the manifest either way
@@ -479,14 +534,17 @@ export async function createSnapshot({ dest, vault, reason = 'auto', force = fal
       stats: { files: Object.keys(files).length, bytes, copied, copiedBytes, linked, unstable, skipped: skipped.slice(0, 200), skippedCount: skipped.length },
     };
     await writeJsonAtomic(path.join(tmp, MANIFEST), manifest);
+    await syncDir(tmp);
     await fsp.rename(tmp, path.join(series, id));
     tmp = null;
+    await syncDir(series);
     await fsp.rm(path.join(series, id, WRITING_MARK), { force: true }).catch(() => {});
     return { id, series, stats: manifest.stats };
   } catch (e) {
     if (tmp) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
     throw e;
   } finally {
+    clearInterval(beat);
     await lock.release().catch(() => {});
   }
 }
@@ -520,14 +578,14 @@ export async function usageModel(seriesList) {
   for (const s of seriesList) {
     for (const snap of s.snaps) {
       const m = await readManifest(s.dir, snap.id); // throws → caller skips the cap check
-      const inos = [];
-      for (const f of m.files.values()) {
-        const k = f.ino ?? `${snap.id}:${Math.random()}`;
+      // A snapshot holds each inode once, however many of its paths point at it (renamed copies are linked too).
+      const mine = new Map(); // key → size
+      for (const [rel, f] of m.files) { const k = f.ino != null ? `i${f.ino}` : `${s.dir}|${snap.id}|${rel}`; if (!mine.has(k)) mine.set(k, f.size); }
+      for (const [k, size] of mine) {
         const r = refs.get(k);
-        if (r) r.n++; else refs.set(k, { size: f.size, n: 1 });
-        inos.push(k);
+        if (r) r.n++; else refs.set(k, { size, n: 1 });
       }
-      owned.set(`${s.dir}|${snap.id}`, inos);
+      owned.set(`${s.dir}|${snap.id}`, [...mine.keys()]);
     }
   }
   let total = 0;
@@ -556,8 +614,10 @@ export async function usageModel(seriesList) {
 export async function deleteSnapshot(series, id) {
   if (!ID_RE.test(id)) throw new BackupError('bad-request', 'Not a snapshot id');
   const dir = path.join(series, id);
+  if (!(await isRealDir(dir))) throw new BackupError('snapshot-unrecognized', id);
   const r = await readJson(path.join(dir, MANIFEST));
   if (r.missing || !validManifest(r.value, id)) throw new BackupError('snapshot-unrecognized', id);
+  if (await isRealDir(path.join(series, `.deleting-${id}`)) !== null) throw new BackupError('busy', 'A folder is in the way');
   const gone = path.join(series, `.deleting-${id}`);
   await writeJsonAtomic(path.join(dir, DELETING_MARK), { format: FORMAT, pluginId: PLUGIN_ID, at: new Date().toISOString() });
   await fsp.rename(dir, gone);
@@ -568,7 +628,7 @@ export async function deleteSnapshot(series, id) {
 export async function pruneSeries(series, now = Date.now(), opts) {
   const lock = await acquireLock(series);
   try {
-    const listing = await listSnapshots(series);
+    const listing = await listSnapshots(series, { fresh: true });
     if (listing.unreadable) return { deleted: [], blocked: 'unreadable' };
     const { drop } = planRetention(listing.snaps, now, opts);
     // Read every manifest we are about to delete first: one that fails to read stops all deletion.
@@ -591,7 +651,7 @@ export async function enforceCap(dest, capBytes, { keepLatest = 3 } = {}) {
   if (unreadable.length) return { deleted: [], blocked: 'unreadable' };
   const lists = [];
   for (const s of series) {
-    const l = await listSnapshots(s.dir);
+    const l = await listSnapshots(s.dir, { fresh: true });
     if (l.unreadable) return { deleted: [], blocked: 'unreadable' };
     lists.push({ dir: s.dir, snaps: l.snaps });
   }
@@ -607,7 +667,9 @@ export async function enforceCap(dest, capBytes, { keepLatest = 3 } = {}) {
     if (model.wouldFree(c.dir, c.id) === 0) continue; // everything in it is still in newer snapshots: deleting gains nothing
     let lock;
     try { lock = await acquireLock(c.dir); } catch { continue; }
-    try { await deleteSnapshot(c.dir, c.id); model.drop(c.dir, c.id); deleted.push({ dir: c.dir, id: c.id }); } catch { /* leave it */ } finally { await lock.release().catch(() => {}); }
+    let ok = false;
+    try { await deleteSnapshot(c.dir, c.id); model.drop(c.dir, c.id); deleted.push({ dir: c.dir, id: c.id }); ok = true; } catch { /* stop: the picture is no longer reliable */ } finally { await lock.release().catch(() => {}); }
+    if (!ok) break;
   }
   return { deleted, usage: model.total, before, overCap: model.total > capBytes };
 }
@@ -678,13 +740,16 @@ export async function restoreToFolder(m, parent, name, { signal } = {}) {
       await fsp.copyFile(abs(m.contentDir, rel), dst, FS.COPYFILE_FICLONE);
       await fsp.chmod(dst, writable(f.mode)).catch(() => {});
       if ((await fsp.lstat(dst)).size !== f.size) throw new BackupError('snapshot-damaged', rel);
+      if (f.sha256 && (await sha256File(dst, signal)) !== f.sha256) throw new BackupError('snapshot-damaged', rel);
       await fsp.utimes(dst, new Date(), new Date(f.mtimeMs)).catch(() => {});
     }
-    for (const [rel, target] of m.symlinks) await fsp.symlink(target, abs(tmp, rel)).catch(() => {});
+    let linkFailures = 0;
+    for (const [rel, target] of m.symlinks) await fsp.symlink(target, abs(tmp, rel)).catch(() => { linkFailures++; });
     const base = safeName(name);
     let final = path.join(parent, base);
     for (let n = 2; await fsp.lstat(final).then(() => true, () => false); n++) final = path.join(parent, `${base} (${n})`);
     await fsp.rename(tmp, final);
+    restoreToFolder.linkFailures = linkFailures;
     return final;
   } catch (e) {
     await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});

@@ -115,6 +115,8 @@ export const STR = {
   restoring: ['正在恢复…', 'Restoring…'],
   restoredAll: ['已恢复 {n} 个文件。恢复前的样子存在 {time} 那一份里。', 'Restored {n} files. The state before is kept in the {time} copy.'],
   restoredSome: ['恢复了 {ok} 个，{bad} 个没成：{list}。恢复前的样子存在 {time} 那一份里。', 'Restored {ok}; {bad} failed: {list}. The state before is kept in the {time} copy.'],
+  preRestoreGaps: ['有文件正在被改动或读不出来，稍等一会再试。', 'Some files are being changed or can\'t be read; try again in a moment.'],
+  trashKept: ['有文件没恢复成，所以现在多出的 {n} 个文件没有挪进回收站。', 'Some files weren\'t restored, so the {n} newer files were left where they are.'],
   noTrash: ['这个版本的 Forsion 不能把文件移进回收站，现在多出的那些没动。', 'This Forsion version can\'t move files to the trash, so the newer files were left as they are.'],
   vaultDialogTitle: ['把整个库恢复到新文件夹', 'Restore the whole vault to a new folder'],
   vaultDialogBody: ['会在原来的库旁边新建一个文件夹，把 {time} 那时的 {files} 个文件放进去。原来的库不动。', 'A new folder is made next to the original vault, holding the {files} files as they were at {time}. The original vault is not touched.'],

@@ -70,7 +70,8 @@ test('backup → change → in-place restore: the state before the restore is ke
   await fsp.writeFile(path.join(vault, '项目/读书会.md'), '# 读书会\n被盖掉了\n');
   const diff = (await svc.snapshot({ series: key, id: first.id })).diff;
   assert.deepEqual(diff.changed.map((c) => c.rel), ['项目/读书会.md']);
-  const pre = await svc.preRestore({ series: key });
+  await assert.rejects(svc.preRestore({ series: key }), { code: 'bad-request' }, 'the files about to change must be named');
+  const pre = await svc.preRestore({ series: key, rels: ['项目/读书会.md', '后来才有.md'] });
   const staged = await svc.stage({ series: key, id: first.id, rels: ['项目/读书会.md'] });
   assert.match(staged.files[0].path, /^cache\/staging\/[0-9a-f]{16}\/0$/);
   assert.equal(staged.files[0].rel, '项目/读书会.md');
@@ -96,6 +97,36 @@ test('restore as a new folder next to the vault, never over it', async (t) => {
   assert.equal(await fsp.readFile(path.join(r.path, '项目/读书会.md'), 'utf8'), '# 读书会\n第一版\n');
   const part = await svc.restoreFolder({ series: key, id: snap.id, name: '只要这一篇', rels: ['项目/读书会.md'] });
   assert.deepEqual(await fsp.readdir(part.path), ['项目']);
+  await assert.rejects(svc.restoreFolder({ series: key, id: snap.id, rels: ['不在这一份里.md'] }), { code: 'bad-request' }, 'a path not in the snapshot is refused, not dropped');
+  await assert.rejects(svc.restoreFolder({ series: key, id: snap.id, rels: ['../x'] }), { code: 'bad-request' });
+});
+
+test('a pre-restore run deletes nothing, and a file it could not save stops the restore', async (t) => {
+  const { svc, vault, vaults, base } = await world(t, { 'a.md': 'a', 'locked.md': 'secret' });
+  await svc.status({ vaults, locale: 'zh' });
+  await svc.patchConfig({ capPercent: 5 });
+  for (let i = 0; i < 5; i++) { await fsp.writeFile(path.join(vault, 'a.md'), `v${i}`); await svc.run({ root: vault }); await idle(svc); }
+  const key = (await svc.status({})).vaults[0].series.key;
+  const before = (await svc.list({ series: key })).snapshots.map((x) => x.id);
+  await new Promise((r) => setTimeout(r, 1100)); // ids are per second
+  const pre = await svc.preRestore({ series: key, rels: ['a.md'] });
+  const after = (await svc.list({ series: key })).snapshots.map((x) => x.id);
+  assert.deepEqual(after.filter((id) => id !== pre.id).sort(), before.sort(), 'nothing pruned or capped right before a restore');
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    await fsp.chmod(path.join(vault, 'locked.md'), 0o000);
+    t.after(() => fsp.chmod(path.join(vault, 'locked.md'), 0o644).catch(() => {}));
+    await new Promise((r) => setTimeout(r, 1100));
+    await assert.rejects(svc.preRestore({ series: key, rels: ['locked.md'] }), { code: 'pre-restore-failed' });
+  }
+  void base;
+});
+
+test('settings changed at the same moment all stick (config writes take turns)', async (t) => {
+  const { svc, vaults, dataDir } = await world(t);
+  await svc.status({ vaults, locale: 'zh' });
+  await Promise.all([svc.patchConfig({ intervalMinutes: 30 }), svc.patchConfig({ capPercent: 40 }), svc.patchConfig({ enabled: true })]);
+  const c = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+  assert.deepEqual([c.intervalMinutes, c.capPercent, c.enabled], [30, 40, true]);
 });
 
 test('destination unplugged: the run says so, nothing is created, and the next tick retries at once', async (t) => {

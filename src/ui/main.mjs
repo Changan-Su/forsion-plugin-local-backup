@@ -327,11 +327,13 @@ export function activate(ctx) {
     notify(t('restoring'));
     let r;
     try { r = await restoreInPlace({ req, storage: ctx.storage, app: ctx.app, snapshot: k, vaultRoot: detail.vault.root, items: picked }); } catch (e) {
-      notify(e?.code === 'pre-restore-failed' ? `${t('code.pre-restore-failed')} ${say(e.cause)}` : say(e), 'error');
+      const why = e?.cause?.code === 'pre-restore-failed' ? t('preRestoreGaps') : say(e?.cause);
+      notify(e?.code === 'pre-restore-failed' ? `${t('code.pre-restore-failed')} ${why}` : say(e), 'error');
       return;
     }
     const time = full(r.preAt);
     if (r.noTrash) notify(t('noTrash'), 'warning');
+    if (r.trashKept?.length) notify(t('trashKept', { n: r.trashKept.length }), 'warning');
     if (r.failed.length) notify(t('restoredSome', { ok: r.restored, bad: r.failed.length, list: r.failed.slice(0, 3).join(lang() === 'en' ? ', ' : '、'), time }), 'warning', { sticky: true });
     else notify(t('restoredAll', { n: r.restored, time }), 'success');
     S.details.delete(keyOf(k.series, k.id));
