@@ -162,12 +162,15 @@ test('interrupted runs: a marked .writing folder is cleaned up; folders that are
   await put(half, { '.forsion-backup-writing': JSON.stringify({ format: 'forsion-local-backup', pluginId: 'local-backup' }), '我的智库/a.md': 'half' });
   const foreign = path.join(r.series, '.writing-mine');
   await put(foreign, { 'notes.md': 'user data' });
+  const lookalike = path.join(r.series, '.deleting-2026-01-02 00-00-00');
+  await put(lookalike, { 'mine.md': 'not ours: no marker' });
   const userFolder = path.join(r.series, '2026-01-01 00-00-00');
   await put(userFolder, { 'mine.txt': 'not a snapshot' });
   await fsp.writeFile(path.join(vault, 'a.md'), 'v2');
   await createSnapshot({ dest, vault: v, reason: 'manual', now: Date.parse('2026-11-27T02:00:00Z') });
   assert.equal(await fsp.stat(half).catch(() => null), null);
   assert.ok(await fsp.stat(path.join(foreign, 'notes.md')));
+  assert.ok(await fsp.stat(path.join(lookalike, 'mine.md')), 'a .deleting- folder without our marker is left alone');
   assert.equal((await listSnapshots(r.series)).broken[0].id, '2026-01-01 00-00-00');
   await assert.rejects(deleteSnapshot(r.series, '2026-01-01 00-00-00'), { code: 'snapshot-unrecognized' });
   assert.ok(await fsp.stat(path.join(userFolder, 'mine.txt')));

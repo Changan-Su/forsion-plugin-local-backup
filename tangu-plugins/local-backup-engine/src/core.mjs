@@ -20,6 +20,7 @@ export const VERSION = 1;
 export const MANIFEST = 'backup.json';
 export const SERIES = 'series.json';
 const WRITING_MARK = '.forsion-backup-writing';
+const DELETING_MARK = '.forsion-backup-deleting';
 const LOCK = '.forsion-backup.lock';
 export const ID_RE = /^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}(?: \(\d{1,3}\))?$/;
 const WIN = process.platform === 'win32';
@@ -339,7 +340,12 @@ async function cleanupStale(dir, { writing, deleting }) {
     if (mark?.value?.format === FORMAT && mark.value.pluginId === PLUGIN_ID) await fsp.rm(d, { recursive: true, force: true }).catch(() => {});
   }
   for (const name of deleting) {
-    if (ID_RE.test(name.slice('.deleting-'.length))) await fsp.rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
+    // Only folders we marked before renaming them: a user folder that merely has the name is left alone.
+    const d = path.join(dir, name);
+    const mark = await readJson(path.join(d, DELETING_MARK)).catch(() => null);
+    if (ID_RE.test(name.slice('.deleting-'.length)) && mark?.value?.format === FORMAT && mark.value.pluginId === PLUGIN_ID) {
+      await fsp.rm(d, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -553,6 +559,7 @@ export async function deleteSnapshot(series, id) {
   const r = await readJson(path.join(dir, MANIFEST));
   if (r.missing || !validManifest(r.value, id)) throw new BackupError('snapshot-unrecognized', id);
   const gone = path.join(series, `.deleting-${id}`);
+  await writeJsonAtomic(path.join(dir, DELETING_MARK), { format: FORMAT, pluginId: PLUGIN_ID, at: new Date().toISOString() });
   await fsp.rename(dir, gone);
   await fsp.rm(gone, { recursive: true, force: true, maxRetries: 2 });
 }
@@ -630,21 +637,23 @@ export async function diffWithCurrent(m, root, { signal, hashBudget = 512 * 1024
 
 const writable = (mode) => ((Number.isInteger(mode) ? mode : 0o644) & 0o777) | 0o200;
 
-/** Copy chosen files out of a snapshot into `outDir/<rel>` (writable copies, content checked against the
- *  manifest). Files over `maxBytes` are reported, not copied. */
-export async function stageFiles(m, rels, outDir, { maxBytes = 256 * 1024 ** 2 } = {}) {
+/** Copy chosen files out of a snapshot into `outDir/<name>` (writable copies, content checked against the
+ *  manifest); `nameOf(rel, i)` picks the file name (default: the vault-relative path). Files over `maxBytes` are
+ *  reported, not copied. */
+export async function stageFiles(m, rels, outDir, { maxBytes = 256 * 1024 ** 2, nameOf = (rel) => rel } = {}) {
   const out = [];
-  for (const rel of rels) {
+  for (const [i, rel] of rels.entries()) {
     if (!safeRel(rel)) throw new BackupError('bad-request', 'Bad path');
     const f = m.files.get(rel);
     if (!f) throw new BackupError('not-in-snapshot', rel);
     if (f.size > maxBytes) { out.push({ rel, size: f.size, tooLarge: true }); continue; }
-    const dst = abs(outDir, rel);
+    const name = nameOf(rel, i);
+    const dst = abs(outDir, name);
     await fsp.mkdir(path.dirname(dst), { recursive: true });
     await fsp.copyFile(abs(m.contentDir, rel), dst);
     await fsp.chmod(dst, 0o644).catch(() => {});
     if (f.sha256 && (await sha256File(dst)) !== f.sha256) { await fsp.rm(dst, { force: true }); throw new BackupError('snapshot-damaged', rel); }
-    out.push({ rel, size: f.size, sha256: f.sha256 });
+    out.push({ rel, name, size: f.size, sha256: f.sha256 });
   }
   return out;
 }

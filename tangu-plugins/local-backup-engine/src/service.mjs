@@ -384,8 +384,9 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     if (!(await liveRoot(m))) throw new BackupError('not-live');
     await cleanStaging().catch(() => {});
     const token = crypto.randomBytes(8).toString('hex');
-    const files = await stageFiles(m, rels, path.join(stagingRoot, token));
-    return { ok: true, token, files: files.map((f) => ({ ...f, path: f.tooLarge ? null : `cache/staging/${token}/${f.rel}` })) };
+    // Staged under numbers, not vault paths: whatever characters a note's path has, the plugin-data path stays plain.
+    const files = await stageFiles(m, rels, path.join(stagingRoot, token), { nameOf: (_rel, i) => String(i) });
+    return { ok: true, token, files: files.map((f) => ({ rel: f.rel, size: f.size, sha256: f.sha256, ...(f.tooLarge ? { tooLarge: true, path: null } : { path: `cache/staging/${token}/${f.name}` }) })) };
   }
   async function unstage({ token }) {
     if (typeof token !== 'string' || !/^[0-9a-f]{16}$/.test(token)) throw new BackupError('bad-request');

@@ -72,7 +72,8 @@ test('backup → change → in-place restore: the state before the restore is ke
   assert.deepEqual(diff.changed.map((c) => c.rel), ['项目/读书会.md']);
   const pre = await svc.preRestore({ series: key });
   const staged = await svc.stage({ series: key, id: first.id, rels: ['项目/读书会.md'] });
-  assert.match(staged.files[0].path, /^cache\/staging\/[0-9a-f]{16}\/项目\/读书会\.md$/);
+  assert.match(staged.files[0].path, /^cache\/staging\/[0-9a-f]{16}\/0$/);
+  assert.equal(staged.files[0].rel, '项目/读书会.md');
   const list = (await svc.list({ series: key })).snapshots;
   const preSnap = list.find((x) => x.id === pre.id);
   assert.equal(preSnap.reason, 'pre-restore');

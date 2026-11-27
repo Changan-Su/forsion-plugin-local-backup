@@ -24,7 +24,8 @@ export function activate(ctx) {
   async function req(path, body) {
     if (typeof ctx.tangu?.request !== 'function') throw Object.assign(new Error('engine'), { code: 'engine' });
     try { return await ctx.tangu.request(ENGINE, path, { method: 'POST', body: body ?? {} }); } catch (e) {
-      const code = typeof e?.code === 'string' && (STR[`code.${e.code}`] || /^[a-z-]+$/.test(e.code)) ? e.code : e?.status ? 'error' : 'engine';
+      // 404 = the route isn't there: the engine half isn't loaded (sandbox, several accounts, an older engine).
+      const code = typeof e?.code === 'string' && (STR[`code.${e.code}`] || /^[a-z-]+$/.test(e.code)) ? e.code : !e?.status || e.status === 404 ? 'engine' : 'error';
       throw Object.assign(new Error(String(e?.message ?? e)), { code, detail: String(e?.message ?? e) });
     }
   }
