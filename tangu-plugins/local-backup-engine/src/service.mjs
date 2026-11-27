@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BackupError, DAY, ID_RE, SERIES, checkDest, createSnapshot, diffWithCurrent, diskSpace, enforceCap, listSeries,
-  listSnapshots, pruneSeries, readJson, readManifest, restoreToFolder, safeName, safeRel, samePath, stageFiles,
+  listSnapshots, overlapVault, pruneSeries, readJson, readManifest, restoreToFolder, safeName, safeRel, samePath, sha256File, stageFiles,
   within, writeJsonAtomic, FORMAT, PLUGIN_ID,
 } from './core.mjs';
 
@@ -86,7 +86,8 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
   }
   // Writes go out one at a time and always carry the latest config / state.
   let configWrites = Promise.resolve(), stateWrites = Promise.resolve();
-  const saveConfig = () => (configWrites = configWrites.catch(() => {}).then(() => writeJsonAtomic(configFile, config)));
+  // Callers save the next config first and only then make it the live one: a save that fails changes nothing.
+  const saveConfig = (value = config) => (configWrites = configWrites.catch(() => {}).then(() => writeJsonAtomic(configFile, value)));
   const saveState = () => {
     if (!stateWritable) return Promise.resolve();
     return (stateWrites = stateWrites.then(() => writeJsonAtomic(stateFile, state)).catch((e) => log(`state.json write failed: ${e.message}`)));
@@ -104,20 +105,21 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     const clean = list.filter((v) => v && typeof v.root === 'string' && path.isAbsolute(v.root)).slice(0, 50);
     if (!clean.length) return;
     let dirty = false;
+    let next;
     if (!config) {
       // Off until the person presses "Start backing up" (and sees where the copies go).
       const dest = defaultDest(locale, home);
-      config = { version: 1, enabled: false, dest, destAuto: true, defaultDest: dest, intervalMinutes: 60, capPercent: 20, vaults: {} };
+      next = { version: 1, enabled: false, dest, destAuto: true, defaultDest: dest, intervalMinutes: 60, capPercent: 20, vaults: {} };
       dirty = true;
-    }
+    } else next = { ...config, vaults: { ...config.vaults } };
     for (const v of clean) {
       const key = vaultKey(v.root);
       const name = typeof v.name === 'string' && v.name.trim() ? v.name.trim().slice(0, 120) : path.basename(key);
-      const cur = config.vaults[key];
-      if (!cur) { config.vaults[key] = { name, enabled: v.cloud !== true, cloud: v.cloud === true, addedAt: new Date(now()).toISOString() }; dirty = true; }
-      else if (cur.name !== name) { cur.name = name; dirty = true; }
+      const cur = next.vaults[key];
+      if (!cur) { next.vaults[key] = { name, enabled: v.cloud !== true, cloud: v.cloud === true, addedAt: new Date(now()).toISOString() }; dirty = true; }
+      else if (cur.name !== name) { next.vaults[key] = { ...cur, name }; dirty = true; }
     }
-    if (dirty) await saveConfig();
+    if (dirty) { await saveConfig(next); config = next; }
   }
 
   // ── destination helpers ──
@@ -156,7 +158,7 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     const st = (state.vaults[root] ??= {});
     const t = now();
     // The destination is fixed for the whole run: a settings change meanwhile applies from the next run.
-    const destPath = config.dest;
+    const destPath = config.dest, capPercent = config.capPercent;
     const dest = await checkDest(destPath, roots(), { autoCreate: config.destAuto });
     if (!dest.ok) {
       if (dest.code === 'dest-missing') state.destMissingSince ??= t;
@@ -178,7 +180,7 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
         if (pr.error) log(`prune failed: ${pr.error.message}`);
         const space = await diskSpace(destPath);
         if (space?.total) {
-          const cap = await enforceCap(destPath, Math.floor(space.total * config.capPercent / 100)).catch((e) => ({ error: e }));
+          const cap = await enforceCap(destPath, Math.floor(space.total * capPercent / 100)).catch((e) => ({ error: e }));
           if (cap.error) log(`size cap check failed: ${cap.error.message}`);
           st.overCap = !!cap.overCap;
         }
@@ -309,9 +311,10 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
         if (path.basename(d) !== sub) {
           const parent = await fsp.stat(d).catch(() => null);
           if (!parent?.isDirectory()) throw new BackupError('dest-missing');
-          // Check before making anything: a pick inside a vault must not leave a stray folder in it.
-          const pre = await checkDest(d, Object.keys(next.vaults), { autoCreate: false });
-          if (!pre.ok && pre.code === 'dest-overlaps-vault') throw new BackupError(pre.code, pre.code, { vault: pre.vault });
+          // Check the folder that would be made, before making it: a pick inside a vault must not leave a stray folder
+          // in it, and picking the folder that holds a vault is fine (the subfolder sits next to the vault).
+          const hit = await overlapVault(path.join(d, sub), Object.keys(next.vaults));
+          if (hit) throw new BackupError('dest-overlaps-vault', 'dest-overlaps-vault', { vault: hit });
           d = path.join(d, sub);
           await fsp.mkdir(d).catch((e) => { if (e.code !== 'EEXIST') throw new BackupError('dest-unwritable', e.code); });
         }
@@ -320,8 +323,8 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
       if (!c.ok) throw new BackupError(c.code, c.code, { vault: c.vault });
       next.dest = d; next.destAuto = samePath(d, next.defaultDest);
     }
+    await saveConfig(next);
     config = next;
-    await saveConfig();
     if (patch.dest || patch.resetDest) { state.destMissingSince = null; await saveState(); }
     return { ok: true, config: publicConfig() };
   }
@@ -332,10 +335,11 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
     await ready();
     if (!configError) return { ok: true, config: publicConfig() };
     await fsp.rename(configFile, `${configFile}.broken-${Date.now()}`).catch((e) => { if (e.code !== 'ENOENT') throw e; });
-    configError = null; config = null;
     const dest = defaultDest(locale, home);
-    config = { version: 1, enabled: true, dest, destAuto: true, defaultDest: dest, intervalMinutes: 60, capPercent: 20, vaults: {} };
-    await saveConfig();
+    const fresh = { version: 1, enabled: true, dest, destAuto: true, defaultDest: dest, intervalMinutes: 60, capPercent: 20, vaults: {} };
+    configError = null; config = null;
+    await saveConfig(fresh);
+    config = fresh;
     return { ok: true, config: publicConfig() };
   }
 
@@ -441,7 +445,10 @@ export function createService({ dataDir, log = () => {}, now = now0, home = os.h
       if (st instanceof Error) { gaps.push(rel); continue; }
       if (!st) continue; // nothing there now: nothing to keep
       const f = m.files.get(rel);
-      if (!st.isFile() || !f || f.unstable || skipped.has(rel)) gaps.push(rel);
+      if (!st.isFile() || !f || f.unstable || skipped.has(rel) || !f.sha256) { gaps.push(rel); continue; }
+      // Changed since it was saved? Then the saved copy is not what the restore would overwrite.
+      const liveSha = await sha256File(path.join(root, ...rel.split("/")), controller.signal).catch(() => null);
+      if (liveSha !== f.sha256) gaps.push(rel);
     }
     if (gaps.length || (m.stats?.skippedCount ?? 0) > (m.stats?.skipped?.length ?? 0)) {
       throw new BackupError('pre-restore-failed', `not saved: ${gaps.slice(0, 5).join(', ') || 'some files'}`, { gaps: gaps.slice(0, 50) });

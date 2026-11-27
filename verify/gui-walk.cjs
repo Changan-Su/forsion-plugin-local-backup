@@ -82,7 +82,8 @@ function seed(home) {
   const until = async (fn, what, ms = 30_000) => { const by = Date.now() + ms; let last; while (Date.now() < by) { try { last = await fn(); if (last) return last } catch (e) { last = e } await sleep(400) } throw Error(`timed out: ${what} (${last?.message ?? last})`) }
   const snaps = () => { const d = path.join(dest, VAULT); return fs.existsSync(d) ? fs.readdirSync(d).filter((n) => /^\d{4}-\d{2}-\d{2} /.test(n)).sort() : [] }
   const manifest = (id) => JSON.parse(fs.readFileSync(path.join(dest, VAULT, id, 'backup.json'), 'utf8'))
-  const primary = () => win.locator('.dialog-btn[data-primary]:visible').last()
+  // ctx.ui.confirm renders dialog.plugin-dialog (.btn.primary); ctx.ui.openDialog renders .dialog-btn[data-primary].
+  const primary = () => win.locator('dialog.plugin-dialog .btn.primary:visible, .dialog-btn[data-primary]:visible').last()
   let guardFailed = null
   const realBefore = REAL_DEFAULTS.filter((p) => fs.existsSync(p))
   try {
@@ -156,17 +157,18 @@ function seed(home) {
       return { inTrash, snapshots: all.length, shotConfirm, shot: await shot('05-restored') }
     })
     await step('restore the note while it is open in the editor', async () => {
-      await win.locator('.rb [aria-label="笔记"]').first().click()
-      await sleep(1500)
-      for (const seg of ['项目', '读书会筹备']) {
-        await win.evaluate((n) => { const r = [...document.querySelectorAll('.wb-view--left button.t2s-folder-row, .wb-view--left .t2s-srow')].find((x) => (x.querySelector('.t2s-group-label, .t2s-srow-title')?.textContent || x.textContent || '').trim() === n); r?.click() }, seg)
-        await sleep(800)
-      }
-      const editor = win.locator('.ProseMirror, [contenteditable="true"]').first()
+      // Open the note the way other Genesis rigs do (amadeus:open-file), then type a line and wait for autosave.
+      const editor = win.locator('.ProseMirror, [contenteditable="true"]', { hasText: '读书会筹备' }).first()
+      await until(async () => {
+        if (await editor.isVisible().catch(() => false)) return true
+        await win.evaluate((p) => window.dispatchEvent(new CustomEvent('amadeus:open-file', { detail: { path: p } })), NOTE).catch(() => {})
+        return false
+      }, 'note open in the editor', 30_000)
       await editor.click()
+      await win.keyboard.press('Meta+ArrowDown')
       await win.keyboard.press('End')
       await win.keyboard.type('走查时加的一行')
-      await sleep(2500) // autosave
+      await until(() => fs.readFileSync(path.join(vault, NOTE), 'utf8').includes('走查时加的一行'), 'typed line saved to disk', 15_000)
       const typed = fs.readFileSync(path.join(vault, NOTE), 'utf8')
       await win.locator('button[data-space-id="local-backup"]:visible, button[data-space-id$=":local-backup"]:visible').first().click().catch(async () => {
         await win.locator('[data-rb-more="top"]:visible').first().click(); await win.locator('button[data-space-id$="local-backup"]').first().click()
@@ -178,7 +180,7 @@ function seed(home) {
       await until(() => primary().isVisible(), 'confirm')
       await primary().click()
       await until(() => fs.readFileSync(path.join(vault, NOTE), 'utf8') === NOTE_TEXT, 'restored on disk')
-      await win.locator('.rb [aria-label="笔记"]').first().click()
+      await win.evaluate((p) => window.dispatchEvent(new CustomEvent('amadeus:open-file', { detail: { path: p } })), NOTE).catch(() => {})
       await sleep(4000) // a stale editor would save its text back within this time
       const disk = fs.readFileSync(path.join(vault, NOTE), 'utf8')
       const shown = await win.locator('.ProseMirror, [contenteditable="true"]').first().innerText().catch(() => '')
@@ -188,7 +190,7 @@ function seed(home) {
     await step('restore the whole vault to a new folder', async () => {
       await win.locator('button[data-space-id$="local-backup"]').first().click().catch(() => {})
       await win.locator('.wb-view--left .t2s-srow').last().click()
-      await win.getByRole('button', { name: '把整个库恢复到新文件夹…' }).click()
+      await win.locator('.lb-view').getByRole('button', { name: '把整个库恢复到新文件夹…' }).click()
       await until(() => primary().isVisible(), 'dialog')
       const shotDialog = await shot('07-vault-dialog')
       await primary().click()

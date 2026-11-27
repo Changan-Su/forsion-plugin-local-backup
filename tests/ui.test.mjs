@@ -91,6 +91,16 @@ test('restore in place: a host that cannot read back is not used to write', asyn
   assert.deepEqual(f.calls, []);
 });
 
+test('restore in place: a name with a backslash is left for "Save a copy", never written or trashed by path', async () => {
+  const f = await fake();
+  f.items.push({ rel: 'odd\\name.md', size: 3, tag: 'added' });
+  const r = await f.run();
+  assert.ok(r.failed.includes('odd\\name.md'));
+  assert.ok(!f.calls.some((c) => c.includes('odd')), 'no host call touches it');
+  assert.ok(!f.calls.preRels.includes('odd\\name.md'));
+  assert.deepEqual(r.trashKept, ['new.md'], 'with a file left out, nothing goes to the trash');
+});
+
 test('paths: letter case counts only where the disk ignores it', () => {
   assert.equal(samePath('/Users/x/Notes', '/users/x/notes/', true), true);
   assert.equal(samePath('/home/x/Notes', '/home/x/notes', false), false);

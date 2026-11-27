@@ -273,6 +273,18 @@ test('folders and files reached through links are never taken for ours', async (
   assert.match(path.basename(s), /^Notes \([0-9a-f]{6}\)$/);
 });
 
+test('a destination without hard links (exFAT): the first backup still works, as a full copy', async (t) => {
+  const { base, vault, dest, v } = await setup(t, { 'a.md': 'a', 'b/c.md': 'c' });
+  const link = fsp.link;
+  fsp.link = async () => { throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' }); };
+  t.after(() => { fsp.link = link; });
+  const r = await createSnapshot({ dest, vault: v, reason: 'manual' });
+  assert.ok(r.id, 'series.json is claimed without a hard link');
+  assert.equal(r.stats.linked, 0);
+  const out = await restoreToFolder(await readManifest(r.series, r.id), base, 'back');
+  assert.deepEqual(await tree(out), await tree(vault));
+});
+
 test('the lock: a second writer is turned away; release only removes our own lock', async (t) => {
   const dir = await tmpdir(t);
   const a = await acquireLock(dir);

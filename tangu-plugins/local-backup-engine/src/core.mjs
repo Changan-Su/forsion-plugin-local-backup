@@ -122,7 +122,33 @@ export async function syncDir(dir) {
 async function writeJsonExclusive(file, value) {
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${rand()}`;
   await fsp.writeFile(tmp, JSON.stringify(value, null, 1), { flag: 'wx' });
-  try { await fsp.link(tmp, file); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; } finally { await fsp.rm(tmp, { force: true }); }
+  try { await fsp.link(tmp, file); return true; } catch (e) {
+    if (e.code === 'EEXIST') return false;
+    if (!NO_LINKS.has(e.code)) throw e;
+    // exFAT / FAT / some shares have no hard links: claim with a rename unless something is already there. The caller
+    // reads the claim back and only takes the folder if it names the same vault.
+    if (await fsp.lstat(file).then(() => true, (x) => (notFound(x) ? false : Promise.reject(x)))) return false;
+    await fsp.rename(tmp, file);
+    return true;
+  } finally { await fsp.rm(tmp, { force: true }); }
+}
+const NO_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EMLINK', 'ENOSYS', 'EXDEV', 'EINVAL']);
+/** The vault (from `vaultRoots`) that `dest` would sit inside or hold, for a `dest` that may not exist yet: compared
+ *  through the real path of its nearest existing parent. Null when it overlaps none. */
+export async function overlapVault(dest, vaultRoots = []) {
+  let base = path.resolve(dest);
+  const rest = [];
+  let destReal = null;
+  for (;;) {
+    try { destReal = path.join(await fsp.realpath(base), ...rest.slice().reverse()); break; } catch (e) {
+      if (!notFound(e)) throw e;
+      const up = path.dirname(base);
+      if (up === base) { destReal = path.resolve(dest); break; }
+      rest.push(path.basename(base)); base = up;
+    }
+  }
+  for (const root of vaultRoots) { const r = await real(root); if (within(destReal, r) || within(r, destReal)) return root; }
+  return null;
 }
 const isRealDir = async (p) => { try { return (await fsp.lstat(p)).isDirectory(); } catch (e) { if (notFound(e)) return null; throw e; } };
 

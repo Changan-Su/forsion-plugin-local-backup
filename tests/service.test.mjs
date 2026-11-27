@@ -156,6 +156,14 @@ test('a destination inside a vault (or holding one) is refused with a reason', a
   await assert.rejects(svc.patchConfig({ dest: path.join(vault, 'backups') }), { code: 'dest-overlaps-vault' });
   await assert.rejects(svc.patchConfig({ dest: home }), { code: 'dest-overlaps-vault' });
   await assert.rejects(svc.patchConfig({ dest: 'relative/path' }), { code: 'dest-invalid' });
+  // Picking the folder that holds the vault is fine: the backups go into a subfolder next to the vault.
+  const parent = path.dirname(vault);
+  const r = await svc.patchConfig({ dest: parent, subfolder: 'Forsion 备份' });
+  assert.equal(r.config.dest, path.join(parent, 'Forsion 备份'));
+  // Picking a folder inside the vault is refused before anything is made there.
+  await fsp.mkdir(path.join(vault, 'inner'));
+  await assert.rejects(svc.patchConfig({ dest: path.join(vault, 'inner'), subfolder: 'Forsion 备份' }), { code: 'dest-overlaps-vault' });
+  assert.equal(await fsp.stat(path.join(vault, 'inner', 'Forsion 备份')).catch(() => null), null);
 });
 
 test('routes: JSON in, JSON out, errors carry a code; no user → 401', async (t) => {

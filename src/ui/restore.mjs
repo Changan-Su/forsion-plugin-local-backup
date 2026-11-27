@@ -15,7 +15,13 @@ export async function sha256Hex(bytes) {
 // macOS and Windows disks ignore letter case by default; elsewhere two spellings are two folders.
 const PLATFORM = (globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '').toLowerCase();
 export const FOLD_CASE = /mac|win|darwin/.test(PLATFORM);
-const norm = (p, fold) => { const s = String(p ?? '').replace(/[\\/]+$/, '').replace(/\\/g, '/'); return fold ? s.toLowerCase() : s; };
+const WIN = /win/.test(PLATFORM) && !/darwin/.test(PLATFORM);
+// Only Windows treats a backslash as a separator; elsewhere it is part of a name.
+const norm = (p, fold) => {
+  let s = String(p ?? '');
+  s = WIN ? s.replace(/\\/g, '/').replace(/\/+$/, '') : s.replace(/\/+$/, '');
+  return fold ? s.toLowerCase() : s;
+};
 export const samePath = (a, b, fold = FOLD_CASE) => !!a && !!b && norm(a, fold) === norm(b, fold);
 
 /**
@@ -33,14 +39,19 @@ export async function restoreInPlace({ req, storage, app, snapshot, vaultRoot, i
   if (!live()) throw Object.assign(new Error('not-live'), { code: 'not-live' });
   // Writing without reading back can't tell a dropped write from a done one.
   if (typeof app.writeBytes !== 'function' || typeof app.readBytes !== 'function') throw Object.assign(new Error('needs-host'), { code: 'needs-host' });
-  const write = items.filter((p) => p.tag !== 'added' && p.size <= STAGE_MAX);
-  const tooLarge = items.filter((p) => p.tag !== 'added' && p.size > STAGE_MAX).map((p) => p.rel);
-  const trash = items.filter((p) => p.tag === 'added');
+  // A backslash in a name (macOS / Linux) is turned into a folder separator by the host's file calls, so such a file
+  // could be written or trashed at another path: those are left for "Save a copy" instead.
+  const odd = items.filter((p) => p.rel.includes('\\'));
+  const plain = items.filter((p) => !p.rel.includes('\\'));
+  const write = plain.filter((p) => p.tag !== 'added' && p.size <= STAGE_MAX);
+  const tooLarge = plain.filter((p) => p.tag !== 'added' && p.size > STAGE_MAX).map((p) => p.rel);
+  const trash = plain.filter((p) => p.tag === 'added');
   const preAt = now();
-  try { await req('/pre-restore', { series: snapshot.series, rels: items.map((p) => p.rel) }); } catch (e) {
+  if (!write.length && !trash.length) return { restored: 0, failed: odd.map((p) => p.rel), tooLarge, noTrash: false, trashKept: [], preAt };
+  try { await req('/pre-restore', { series: snapshot.series, rels: [...write, ...trash].map((p) => p.rel) }); } catch (e) {
     throw Object.assign(new Error(e?.message ?? 'pre-restore failed'), { code: 'pre-restore-failed', cause: e });
   }
-  const failed = [], trashKept = [];
+  const failed = odd.map((p) => p.rel), trashKept = [];
   let restored = 0, token = null, noTrash = false;
   try {
     if (write.length) {
