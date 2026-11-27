@@ -30,8 +30,10 @@ export function activate(ctx) {
     }
   }
   const say = (e) => (STR[`code.${e?.code}`] ? t(`code.${e.code}`) : t('code.error', { detail: e?.detail ?? e?.message ?? '' }));
-  const notify = (msg, level = 'info', extra = {}) => ctx.notify?.(msg, { level, title: t('title'), ...extra });
+  // The host already heads each notification with the plugin's name, so no title of our own.
+  const notify = (msg, level = 'info', extra = {}) => ctx.notify?.(msg, { level, ...extra });
   const fail = (e) => notify(say(e), 'error');
+  const RESTORE_KEY = 'local-backup-restore';
 
   // ── formatting ──
   const loc = () => (lang() === 'en' ? 'en-US' : 'zh-CN');
@@ -239,7 +241,13 @@ export function activate(ctx) {
   }
   function select(key) {
     if (key === 'status') S.active = null;
-    else { const k = splitKey(key); if (!k) return; S.active = k; S.details.delete(key); }
+    else {
+      const k = splitKey(key); if (!k) return;
+      // Clicking a time point (even the one already open) compares it with the vault as it is now, not as it was
+      // when the comparison was first drawn.
+      S.active = k; S.details.delete(key);
+      for (const v of views) v.sig = null;
+    }
     if (!views.size) ctx.openView?.(VIEW);
     emit();
   }
@@ -324,18 +332,19 @@ export function activate(ctx) {
     if (big) lines.push(t('restoreTooLarge', { n: big }));
     const ok = await (ctx.ui?.confirm?.({ title: t('restoreTitle', { n: count }), body: lines.join(' '), ok: t('restoreGo') }) ?? Promise.resolve(false));
     if (!ok || !count) return;
-    notify(t('restoring'));
+    notify(t('restoring'), 'info', { key: RESTORE_KEY });
     let r;
     try { r = await restoreInPlace({ req, storage: ctx.storage, app: ctx.app, snapshot: k, vaultRoot: detail.vault.root, items: picked }); } catch (e) {
       const why = e?.cause?.code === 'pre-restore-failed' ? t('preRestoreGaps') : say(e?.cause);
-      notify(e?.code === 'pre-restore-failed' ? `${t('code.pre-restore-failed')} ${why}` : say(e), 'error');
+      notify(e?.code === 'pre-restore-failed' ? `${t('code.pre-restore-failed')} ${why}` : say(e), 'error', { key: RESTORE_KEY });
       return;
     }
     const time = full(r.preAt);
     if (r.noTrash) notify(t('noTrash'), 'warning');
     if (r.trashKept?.length) notify(t('trashKept', { n: r.trashKept.length }), 'warning');
-    if (r.failed.length) notify(t('restoredSome', { ok: r.restored, bad: r.failed.length, list: r.failed.slice(0, 3).join(lang() === 'en' ? ', ' : '、'), time }), 'warning', { sticky: true });
-    else notify(t('restoredAll', { n: r.restored, time }), 'success');
+    // Same key as "Restoring…": the result takes its place instead of stacking beside it.
+    if (r.failed.length) notify(t('restoredSome', { ok: r.restored, bad: r.failed.length, list: r.failed.slice(0, 3).join(lang() === 'en' ? ', ' : '、'), time }), 'warning', { sticky: true, key: RESTORE_KEY });
+    else notify(t('restoredAll', { n: r.restored, time }), 'success', { key: RESTORE_KEY });
     S.details.delete(keyOf(k.series, k.id));
     for (const v of views) v.sig = null; // reload the comparison with the restored files
     await refresh();

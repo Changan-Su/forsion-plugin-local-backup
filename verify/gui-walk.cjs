@@ -157,15 +157,26 @@ function seed(home) {
       return { inTrash, snapshots: all.length, shotConfirm, shot: await shot('05-restored') }
     })
     await step('restore the note while it is open in the editor', async () => {
-      // Open the note the way other Genesis rigs do (amadeus:open-file), then type a line and wait for autosave.
-      const editor = win.locator('.ProseMirror, [contenteditable="true"]', { hasText: '读书会筹备' }).first()
+      // Open the note the way Genesis's own rigs do (daily-template.e2e.cjs): the notes Space, then the note's row in
+      // the left tree. The v4 editor shows the "# 读书会筹备" heading as the page title, outside .ProseMirror.
+      const notesSpace = win.locator('.rb-space[aria-label="笔记"], .rb-space[aria-label="Note"]').first()
+      const body = win.locator('.unified-body .ProseMirror').first()
+      const tabOpen = () => win.locator('.wb-tab-name', { hasText: '读书会筹备' }).first().isVisible().catch(() => false)
+      await notesSpace.click()
       await until(async () => {
-        if (await editor.isVisible().catch(() => false)) return true
-        await win.evaluate((p) => window.dispatchEvent(new CustomEvent('amadeus:open-file', { detail: { path: p } })), NOTE).catch(() => {})
+        if ((await tabOpen()) && (await body.isVisible().catch(() => false))) return true
+        const row = win.locator('.wb-view--left .t2s-srow', { hasText: '读书会筹备' }).first()
+        if (await row.isVisible().catch(() => false)) { await row.click().catch(() => {}); return false }
+        const folder = win.locator('.wb-view--left', { hasText: '项目' }).getByText('项目', { exact: true }).first()
+        if (await folder.isVisible().catch(() => false)) await folder.click().catch(() => {})
+        else await win.evaluate((p) => window.dispatchEvent(new CustomEvent('amadeus:open-file', { detail: { path: p } })), NOTE).catch(() => {})
         return false
-      }, 'note open in the editor', 30_000)
-      await editor.click()
-      await win.keyboard.press('Meta+ArrowDown')
+      }, 'note open in the editor', 30_000).catch(async (e) => {
+        const seen = await win.evaluate(() => ({ tabs: [...document.querySelectorAll('.wb-tab-name')].map((x) => x.textContent), editable: [...document.querySelectorAll('[contenteditable="true"]')].map((x) => `${x.className}`.slice(0, 40) + ':' + (x.textContent || '').slice(0, 30)) })).catch(() => null)
+        throw Error(`${e.message} ${JSON.stringify(seen)}`)
+      })
+      await win.waitForTimeout(1200)
+      await win.locator('.unified-body .ProseMirror li, .unified-body .ProseMirror > p').last().click()
       await win.keyboard.press('End')
       await win.keyboard.type('走查时加的一行')
       await until(() => fs.readFileSync(path.join(vault, NOTE), 'utf8').includes('走查时加的一行'), 'typed line saved to disk', 15_000)
@@ -180,10 +191,10 @@ function seed(home) {
       await until(() => primary().isVisible(), 'confirm')
       await primary().click()
       await until(() => fs.readFileSync(path.join(vault, NOTE), 'utf8') === NOTE_TEXT, 'restored on disk')
-      await win.evaluate((p) => window.dispatchEvent(new CustomEvent('amadeus:open-file', { detail: { path: p } })), NOTE).catch(() => {})
+      await notesSpace.click()
       await sleep(4000) // a stale editor would save its text back within this time
       const disk = fs.readFileSync(path.join(vault, NOTE), 'utf8')
-      const shown = await win.locator('.ProseMirror, [contenteditable="true"]').first().innerText().catch(() => '')
+      const shown = await body.innerText().catch(() => '')
       if (disk !== NOTE_TEXT) throw Error(`the open editor wrote its old text back: ${JSON.stringify(disk.slice(0, 80))}`)
       return { typedSaved: typed.includes('走查时加的一行'), editorShowsRestored: !shown.includes('走查时加的一行'), shot: await shot('06-editor-after-restore') }
     })
