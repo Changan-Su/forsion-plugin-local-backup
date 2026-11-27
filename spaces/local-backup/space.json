@@ -1,0 +1,11 @@
+{
+  "id": "local-backup",
+  "name": { "zh": "本地备份", "en": "Local backup" },
+  "icon": "archive",
+  "version": "1.0.0",
+  "layout": {
+    "main": [{ "type": "plugin:local-backup:main", "mainPage": true, "pinned": true }],
+    "left": [{ "type": "workspace", "pinned": true, "params": { "mode": "plugin:local-backup:snapshots" } }]
+  },
+  "requires": { "views": ["plugin:local-backup:main", "workspace"] }
+}
