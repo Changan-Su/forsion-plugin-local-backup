@@ -1,0 +1,10 @@
+{
+  "id": "local-backup-engine",
+  "name": "本地备份引擎",
+  "nameEn": "Local backup engine",
+  "description": "按时把智库复制一份到你选的文件夹，并从中恢复。",
+  "descriptionEn": "Copies your vaults to a folder you choose on a schedule, and restores from those copies.",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "entry": "src/index.mjs"
+}
